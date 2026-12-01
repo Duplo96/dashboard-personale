@@ -65,6 +65,26 @@ function addPeriod(s, repeat) {
   const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
   t.setDate(Math.min(d, last)); return iso(t);
 }
+// prossima scadenza di una spesa ricorrente; "left" = rate rimaste, compresa quella corrente
+function addNext(b) {
+  if (!b.repeat || b.left === 1) return;
+  const due = addPeriod(b.due, b.repeat);
+  if (D.bills.some((i) => i.supplier === b.supplier && i.due === due)) return;
+  const n = { id: uid(), supplier: b.supplier, type: b.type, amount: b.amount, due, paidDate: null, repeat: b.repeat, source: b.source || 'manuale' };
+  ['auto', 'holder', 'invoice'].forEach((k) => { if (b[k]) n[k] = b[k]; });
+  if (k_isNum(b.left)) n.left = b.left - 1;
+  D.bills.push(n);
+}
+const k_isNum = (v) => typeof v === 'number';
+// addebito automatico: alla data prevista la spesa risulta pagata e si crea la successiva
+function applyAuto() {
+  let changed = false;
+  for (let i = 0; i < D.bills.length && i < 5000; i++) {
+    const b = D.bills[i];
+    if (b.auto && !b.paidDate && b.due <= today()) { b.paidDate = b.due; addNext(b); changed = true; }
+  }
+  return changed;
+}
 function openAdd(startTab) {
   if (document.querySelector('.ovl')) return;
   const o = document.createElement('div'); o.className = 'ovl';
@@ -76,6 +96,7 @@ function openAdd(startTab) {
       <div class="two"><select name="type">${TYPES.map((t) => `<option>${t}</option>`).join('')}</select><input name="amount" type="number" step="0.01" min="0" placeholder="Importo €" required></div>
       <div class="two"><input name="due" type="date" required value="${today()}" title="Prossima scadenza"><select name="repeat"><option value="">Una tantum</option><option value="mensile" selected>Ogni mese</option><option value="annuale">Ogni anno</option></select></div>
       <label><input type="checkbox" name="paid"> Già pagata</label>
+      <label><input type="checkbox" name="auto"> Addebito automatico</label>
       <div class="act"><button type="button" class="cancel">Annulla</button><button class="btn">Aggiungi</button></div>
     </div>
     <div data-p="f" class="pane" hidden>
@@ -94,16 +115,18 @@ function openAdd(startTab) {
   f.onsubmit = (e) => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(f));
-    const mk = (due, paidDate) => ({ id: uid(), supplier: v.supplier.trim(), type: v.type, amount: Number(v.amount), due, paidDate, repeat: v.repeat || null, source: 'manuale' });
+    const mk = (due, paidDate) => ({ id: uid(), supplier: v.supplier.trim(), type: v.type, amount: Number(v.amount), due, paidDate, repeat: v.repeat || null, source: 'manuale', ...(v.auto ? { auto: true } : {}) });
     D.bills.push(mk(v.due, v.paid ? v.due : null));
     if (v.paid && v.repeat) D.bills.push(mk(addPeriod(v.due, v.repeat), null));
-    close(); save(); view = 'bills'; render();
+    applyAuto(); close(); save(); view = 'bills'; render();
   };
   tab(startTab || 'q'); f.querySelector('input[name=supplier]').focus();
 }
 function billMeta(b) {
   const bits = [b.type, 'scade ' + fmt(b.due)];
   if (b.repeat) bits.push('ogni ' + (b.repeat === 'annuale' ? 'anno' : 'mese'));
+  if (b.auto) bits.push('addebito automatico');
+  if (k_isNum(b.left) && !b.paidDate) bits.push(b.left === 1 ? 'ultima rata' : b.left + ' rate rimaste');
   const det = [b.holder && 'Intestatario: ' + b.holder, b.pod && 'POD/PDR ' + b.pod, b.period && 'Periodo ' + b.period, b.invoice && 'Fatt. ' + b.invoice].filter(Boolean);
   return esc(bits.join(' · ')) + (det.length ? '<br>' + esc(det.join(' · ')) : '') + (b.source === 'claude' ? ' <span class="tag">da Claude</span>' : '');
 }
@@ -112,11 +135,13 @@ function billMeta(b) {
 const billPill = (b) => {
   if (b.paidDate) return `<span class="pill ok">Pagata il ${fmt(b.paidDate)}</span>`;
   const d = days(b.due);
+  if (b.auto && d >= 0) return `<span class="pill neu">Addebito il ${fmt(b.due)}</span>`;
   if (d < 0) return `<span class="pill bad">Scaduta da ${-d} g</span>`;
   if (d <= 14) return `<span class="pill warn">Scade tra ${d} g</span>`;
   if (d > FAR) return `<span class="pill neu">Scade il ${fmt(b.due)}</span>`;
   return `<span class="pill neu">Scade tra ${d} g</span>`;
 };
+const xPill = (x) => x.auto ? `<span class="pill neu">Addebito il ${fmt(x.date)}</span>` : x.contract ? dlPill(x.date, 'Scade tra') : dlPill(x.date);
 const dlPill = (s, label = 'Tra') => {
   const d = days(s);
   if (d < 0) return `<span class="pill bad">Scaduta da ${-d} g</span>`;
@@ -129,7 +154,7 @@ const VEH = [['insurance', 'insuranceDue', 'Assicurazione'], ['tax', 'taxDue', '
 
 function allDeadlines() {
   const out = [];
-  D.bills.filter((b) => !b.paidDate).forEach((b) => out.push({ what: ['Casa', 'Telefono e internet'].includes(groupOf(b.type)) ? `Bolletta ${b.type}` : b.type, who: b.supplier, date: b.due, extra: eur(b.amount) }));
+  D.bills.filter((b) => !b.paidDate).forEach((b) => out.push({ what: ['Casa', 'Telefono e internet'].includes(groupOf(b.type)) ? `Bolletta ${b.type}` : b.type, who: b.supplier, date: b.due, extra: eur(b.amount), auto: b.auto }));
   D.vehicles.forEach((v) => VEH.forEach(([k, f, l]) => v[f] && !v.paid[k] && out.push({ what: l, who: v.name, date: v[f] })));
   D.contracts.forEach((c) => c.end && out.push({ what: 'Fine contratto', who: c.name, date: c.end, contract: true }));
   return out.sort((a, b) => a.date.localeCompare(b.date));
@@ -281,7 +306,7 @@ const views = {
     </div>
     <div class="grid g2" style="margin-top:14px">
       <div class="glass card">${areaChart()}</div>
-      <div class="glass card"><h2>Prossime scadenze · ${urgent} entro 30 giorni</h2>${dl.slice(0, 4).map((x) => `<div class="row"><div class="t">${esc(x.what)}<small>${esc(x.who)} · ${fmt(x.date)}</small></div><div class="amt">${esc(x.extra || '')}</div>${x.contract ? dlPill(x.date, 'Scade tra') : dlPill(x.date)}</div>`).join('') || '<div class="empty">Nessuna scadenza.</div>'}</div>
+      <div class="glass card"><h2>Prossime scadenze · ${urgent} entro 30 giorni</h2>${dl.slice(0, 4).map((x) => `<div class="row"><div class="t">${esc(x.what)}<small>${esc(x.who)} · ${fmt(x.date)}</small></div><div class="amt">${esc(x.extra || '')}</div>${xPill(x)}</div>`).join('') || '<div class="empty">Nessuna scadenza.</div>'}</div>
     </div>
     <div class="grid g2b" style="margin-top:14px">
       <div class="glass card"><h2>Spese recenti</h2>${recent.map((b) => `<div class="row"><div class="t">${esc(b.supplier)}<small>${esc(b.type)} · ${fmt(b.due)}</small></div><div class="amt">${eur(b.amount)}</div>${billPill(b)}</div>`).join('') || '<div class="empty">Nessuna spesa.</div>'}</div>
@@ -296,7 +321,7 @@ const views = {
     <div class="glass card">${rows.map((b) => `<div class="row">
       <div class="t">${esc(b.supplier)}<small>${billMeta(b)}</small></div>
       <div class="amt">${eur(b.amount)}</div>${billPill(b)}
-      ${b.paidDate ? `<button class="mini" data-unpay="${b.id}">Annulla</button>` : `<input type="date" id="pd-${b.id}" value="${today()}" title="Data pagamento"><button class="mini" data-pay="${b.id}">Segna pagata</button>`}
+      ${b.paidDate ? `<button class="mini" data-unpay="${b.id}">Annulla</button>` : b.auto ? '' : `<input type="date" id="pd-${b.id}" value="${today()}" title="Data pagamento"><button class="mini" data-pay="${b.id}">Segna pagata</button>`}
       <button class="x" data-del="bills:${b.id}">&#10005;</button></div>`).join('') || '<div class="empty">Nessuna spesa.</div>'}</div>`;
   },
   cars() {
@@ -311,7 +336,7 @@ const views = {
       <div class="amt">${c.cost ? eur(c.cost) : ''}</div>${c.end ? dlPill(c.end, 'Scade tra') : ''}<button class="x" data-del="contracts:${c.id}">&#10005;</button></div>`).join('') || '<div class="empty">Nessun contratto.</div>'}</div>`;
   },
   deadlines() {
-    return `<h1>Scadenze</h1><div class="glass card">${allDeadlines().map((x) => `<div class="row"><div class="t">${esc(x.what)}<small>${esc(x.who)} · ${fmt(x.date)}</small></div><div class="amt">${esc(x.extra || '')}</div>${x.contract ? dlPill(x.date, 'Scade tra') : dlPill(x.date)}</div>`).join('') || '<div class="empty">Nessuna scadenza.</div>'}</div>`;
+    return `<h1>Scadenze</h1><div class="glass card">${allDeadlines().map((x) => `<div class="row"><div class="t">${esc(x.what)}<small>${esc(x.who)} · ${fmt(x.date)}</small></div><div class="amt">${esc(x.extra || '')}</div>${xPill(x)}</div>`).join('') || '<div class="empty">Nessuna scadenza.</div>'}</div>`;
   }
 };
 
@@ -326,8 +351,9 @@ function render() {
   document.querySelectorAll('[data-add]').forEach((x) => x.onclick = () => openAdd(x.dataset.add));
   f('#fc', (o) => D.contracts.push({ id: uid(), ...o, cost: Number(o.cost) || 0 }));
   const vget = (s) => { const [id, k] = s.split(':'); return [D.vehicles.find((v) => v.id === id), k]; };
-  document.querySelectorAll('[data-pay]').forEach((x) => x.onclick = () => { const b = D.bills.find((i) => i.id === x.dataset.pay); b.paidDate = $('#pd-' + b.id).value || today(); if (b.repeat) { const nd = addPeriod(b.due, b.repeat); if (!D.bills.some((i) => i.supplier === b.supplier && i.due === nd)) D.bills.push({ id: uid(), supplier: b.supplier, type: b.type, amount: b.amount, due: nd, paidDate: null, repeat: b.repeat, source: b.source || 'manuale' }); } save(); render(); });
-  document.querySelectorAll('[data-unpay]').forEach((x) => x.onclick = () => { D.bills.find((i) => i.id === x.dataset.unpay).paidDate = null; save(); render(); });
+  document.querySelectorAll('[data-pay]').forEach((x) => x.onclick = () => { const b = D.bills.find((i) => i.id === x.dataset.pay); b.paidDate = $('#pd-' + b.id).value || today(); addNext(b); save(); render(); });
+  document.querySelectorAll('[data-unpay]').forEach((x) => x.onclick = () => { const b = D.bills.find((i) => i.id === x.dataset.unpay); b.paidDate = null; if (b.auto && b.due <= today()) delete b.auto; // altrimenti tornerebbe subito pagata
+    save(); render(); });
   document.querySelectorAll('[data-vpay]').forEach((x) => x.onclick = () => { const [v, k] = vget(x.dataset.vpay); v.paid[k] = today(); save(); render(); });
   document.querySelectorAll('[data-vunpay]').forEach((x) => x.onclick = () => { const [v, k] = vget(x.dataset.vunpay); delete v.paid[k]; save(); render(); });
   document.querySelectorAll('[data-vf]').forEach((x) => x.onchange = () => {
@@ -346,7 +372,7 @@ $('#addBtn').onclick = () => openAdd('q');
 $('#openVault').onclick = () => window.api.openVault();
 window.addEventListener('focus', async () => { // ricarica se i dati sono cambiati su disco (es. bolletta registrata da Claude)
   if (document.querySelector('.ovl') || document.querySelector('input:focus')) return;
-  try { const d = await window.api.load(); if (JSON.stringify(d) !== JSON.stringify(D)) { D = d; migrate(); render(); } } catch (_) {}
+  try { const d = await window.api.load(); const diff = JSON.stringify(d) !== JSON.stringify(D); if (diff) { D = d; migrate(); } const paid = applyAuto(); if (paid) save(); if (diff || paid) render(); } catch (_) {}
 });
 $('#exportMobile').onclick = async () => {
   const a = await askPass('Esporta per iPhone', 'Scegli una password: i dati verranno cifrati con questa e la chiederà l\'iPhone', false);
@@ -363,4 +389,4 @@ const fdt = (s) => new Date(s).toLocaleString('it-IT', { day: '2-digit', month: 
 window.api.version().then((v) => {
   $('#ver').textContent = 'v' + (v.version || '?') + (v.released ? ' · ' + fdt(v.released) : '');
 }).catch(() => {});
-Promise.all([window.api.load(), window.api.photo(), window.api.credit()]).then(([d, p, c]) => { D = d; photo = p; photoCredit = c; migrate(); render(); });
+Promise.all([window.api.load(), window.api.photo(), window.api.credit()]).then(([d, p, c]) => { D = d; photo = p; photoCredit = c; migrate(); if (applyAuto()) save(); render(); });
